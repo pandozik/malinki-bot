@@ -93,9 +93,7 @@ def save_new_route(user_id: int, name: str, start: str, end: str):
     conn.commit(); conn.close()
 
 def generate_hash(text): return hashlib.md5(text.encode('utf-8')).hexdigest()
-
-def slug(text: str) -> str:
-    return re.sub(r'\s+', '_', text.strip())[:24]
+def slug(text: str) -> str: return re.sub(r'\s+', '_', text.strip())[:24]
 
 def is_news_seen(user_id, news_hash):
     conn = sqlite3.connect("users.db"); cursor = conn.cursor()
@@ -109,7 +107,6 @@ def mark_news_as_seen(user_id, news_hash):
     conn.commit(); conn.close()
 
 def cleanup_old_news():
-    """Вызывается раз в сутки по крону, чтобы не нагружать БД"""
     cutoff = (datetime.now(MSK_TZ) - timedelta(days=3)).strftime("%Y-%m-%d")
     conn = sqlite3.connect("users.db"); cursor = conn.cursor()
     cursor.execute("DELETE FROM seen_news WHERE seen_date < ?", (cutoff,))
@@ -174,10 +171,11 @@ TOWNS = {
     "Ильинское-Хованское": (r'\bильинск(?:ое|ом|ого)[- ]хованск\w+', "Ильинский район"),
 }
 
-THEFT_PATTERN = r'\b(угон\w*|угнал\w*|похищ\w*\s+(?:авто|машин|транспорт|ваз|лада|иномарк)|похитил\w*\s+(?:авто|машин|транспорт)|розыск\w*\s+(?:авто|машин|транспорт)|краж\w*\s+(?:авто|машин))\b'
-PEDESTRIAN_PATTERN = r'\b(сбил\w*\s+(?:пешеход|человек|мужчин|женщин|ребенк|девочк|мальчик|пенсионер|подростк)|наезд\w*\s+на\s+пешеход|пешеход\w*\s+(?:попал|оказался)\s+под\s+колес)\b'
-ROADWORK_PATTERN = r'\b(перекрыт\w*|перекро\w*|перекрыва\w*|ограничен\w*\s+движен|ремонт\w*\s+дорог|закрыт\w*\s+движен|объезд\w*|светофор\w*\s+не\s+работа|отключ\w*\s+светофор|ямочн\w*\s+ремонт|реверсивн\w*\s+движен)\b'
-TRAFFIC_PATTERN = r'\b(дтп|авария|аварии|аварий|пробка|пробки|затор|столкновение|пострадал|скопление|затруднено|вылет|опрокидывание|перевертыш|лобовое|врезался|протаранил|снесло|фура|эвакуатор|парализовало|наезд|сбил)\b'
+# Расширенные паттерны (добавлены "влетел", "занесло", "разбился" и т.д.)
+THEFT_PATTERN = r'\b(угон\w*|угнал\w*|похищ\w*\s+(?:авто|машин|транспорт)|розыск\w*\s+(?:авто|машин))\b'
+PEDESTRIAN_PATTERN = r'\b(сбил\w*\s+(?:пешеход|человек|мужчин|женщин|ребенк|девочк|мальчик|пенсионер|подростк)|наезд\w*\s+на\s+пешеход)\b'
+ROADWORK_PATTERN = r'\b(перекрыт\w*|перекро\w*|ограничен\w*\s+движен|ремонт\w*\s+дорог|закрыт\w*\s+движен|объезд\w*|светофор\w*\s+не\s+работа)\b'
+TRAFFIC_PATTERN = r'\b(дтп|авария|аварии|аварий|пробка|пробки|затор|столкновение|пострадал|скопление|затруднено|вылет|опрокидывание|перевертыш|лобовое|врезался|протаранил|снесло|фура|эвакуатор|парализовало|наезд|сбил|влетел|занесло|разбился|догнал|разорвало)\b'
 WEATHER_ROAD_PATTERN = r'\b(гололед\w*|гололёд\w*|скользк\w+\s+дорог\w*|снежн\w+\s+накат\w*|наледь\w*)\b'
 
 STOP_WORDS = ["украин", "москв", "петербург", "росси", "сша", "европ", "пробаци", "проблем", "политика", "спецоперац"]
@@ -200,6 +198,7 @@ VK_GROUPS = [
     "https://m.vk.ru/dtp_ivanovo", "https://m.vk.ru/ivanovonews",
     "https://m.vk.ru/kineshma_chp", "https://m.vk.ru/shuya_chp"
 ]
+LOCAL_VK = ["avtopartner_ivanovo", "chp_ivanovo", "dtp_ivanovo", "kineshma_chp", "shuya_chp"]
 
 # =====================================================================
 #                         ВСПОМОГАТЕЛЬНОЕ
@@ -509,7 +508,7 @@ def get_news_core(text):
     return generate_hash("_".join(core))
 
 # =====================================================================
-#                     ПАРСИНГ НОВОСТЕЙ
+#                     ПАРСИНГ НОВОСТЕЙ (ЛОЯЛЬНЫЙ К ЛОКАЛЬНЫМ)
 # =====================================================================
 def is_auto_related(lower_text: str) -> bool:
     return bool(re.search(TRAFFIC_PATTERN, lower_text) or re.search(THEFT_PATTERN, lower_text) or 
@@ -559,31 +558,44 @@ async def fetch_tg(session, channel):
         if event_date_ok(text):
             lower = text.lower()
             local = channel in LOCAL_TG
-            if is_auto_related(lower) and (local or is_region_related(lower)) and not any(sw in lower for sw in STOP_WORDS):
-                loc = extract_location(text)
-                items.append({"full_text": text, "dt": dt, "time": format_time(dt), "source": f"t.me/{channel}", **loc})
+            
+            # Для локальных каналов: только проверка на авто-тему. Стоп-слова игнорируем.
+            if is_auto_related(lower) and (local or is_region_related(lower)):
+                if local or not any(sw in lower for sw in STOP_WORDS):
+                    loc = extract_location(text)
+                    if local and not loc["city"] and not loc["district"]:
+                        loc["city"] = "Иваново"
+                        loc["filter_city"] = "Иваново"
+                    items.append({"full_text": text, "dt": dt, "time": format_time(dt), "source": f"t.me/{channel}", **loc})
     return items
 
 async def fetch_vk(session, group_url):
     soup = BeautifulSoup(await http_get(session, group_url, 12), "html.parser")
     items = []
-    for post in soup.find_all("div", class_="wall_post_text"):
+    for post in soup.find_all("div", class_=["wall_post_text", "post__text"]): # добавили post__text для новых версий ВК
         if not vk_post_is_fresh(post): continue
         text = clean_telegram_text(post.get_text(separator="\n", strip=True))
         if event_date_ok(text):
             lower = text.lower()
-            if is_auto_related(lower) and is_region_related(lower) and not any(sw in lower for sw in STOP_WORDS):
-                loc = extract_location(text)
-                items.append({"full_text": text, "dt": None, "time": "Сегодня/вчера", "source": "VK", **loc})
+            
+            # Определяем, локальная ли это группа
+            is_local_vk = any(g in group_url for g in LOCAL_VK)
+            
+            if is_auto_related(lower) and (is_local_vk or is_region_related(lower)):
+                if is_local_vk or not any(sw in lower for sw in STOP_WORDS):
+                    loc = extract_location(text)
+                    if is_local_vk and not loc["city"] and not loc["district"]:
+                        loc["city"] = "Иваново"
+                        loc["filter_city"] = "Иваново"
+                    items.append({"full_text": text, "dt": None, "time": "Сегодня/вчера", "source": "VK", **loc})
     return items
 
 # =====================================================================
-#                    КЭШИРОВАНИЕ И СВОДКА (ЯДРО ОПТИМИЗАЦИИ)
+#                    КЭШИРОВАНИЕ И СВОДКА
 # =====================================================================
 _events_cache = {"ts": 0.0, "data": []}
 
 async def fetch_all_events():
-    """Парсит все источники ОДИН раз в 5 минут и отдает из кэша"""
     if time.time() - _events_cache["ts"] < 300:
         return [dict(e) for e in _events_cache["data"]]
         
@@ -610,13 +622,9 @@ def is_duplicate_text(text1, text2, threshold=0.65):
     return seq.ratio() > threshold
 
 async def get_traffic_summary(user_id, user_cities, mark_seen=True):
-    # 1. Берем новости из кэша (или парсим, если кэш устарел)
     all_news = await fetch_all_events()
-
-    if not all_news: 
-        return "✅ <b>Свежих сообщений о ДТП нет (за сегодня и вчера).</b>"
+    if not all_news: return "✅ <b>Свежих сообщений о ДТП нет (за сегодня и вчера).</b>"
         
-    # 2. Дедупликация
     unique_news = []
     for news in all_news:
         is_dup = False
@@ -629,7 +637,6 @@ async def get_traffic_summary(user_id, user_cities, mark_seen=True):
     filtered_news = []
     jam_streets = set()
     
-    # 3. Фильтрация под конкретного пользователя
     for news in unique_news:
         header, impact_text, is_high = classify_event_and_impact(news["full_text"], city=news["city"])
         news["header"] = header
@@ -750,14 +757,10 @@ async def broadcast_job():
     users = get_users_for_broadcast(current_time)
     if not users: return
 
-    # 1. Сначала собираем данные ОДИН раз
     weather_text, is_bad = await get_weather_ivanovo()
     fuel_text = await get_fuel_prices(show_delta=True)
-    
-    # Предварительно прогреваем кэш новостей
     await fetch_all_events()
     
-    # 2. Рассылаем пользователям (данные уже в кэше)
     for user_id in users:
         user_cities = get_user_cities(user_id)
         traffic_text = await get_traffic_summary(user_id, user_cities)
@@ -966,18 +969,13 @@ async def process_save_settings(callback: CallbackQuery):
     await callback.message.edit_text("✅ Настройки городов сохранены!")
     await callback.answer()
 
-# =====================================================================
-#                           ЗАПУСК
-# =====================================================================
 async def main():
     scheduler = AsyncIOScheduler(timezone=MSK_TZ)
-    # Рассылка проверяется каждую минуту
     scheduler.add_job(broadcast_job, trigger='cron', minute='*')
-    # Очистка старой базы (кэша прочитанных) раз в сутки в 03:00 ночи
     scheduler.add_job(cleanup_old_news, trigger='cron', hour=3, minute=0)
     
     scheduler.start()
-    print("Бот запущен. Кэширование и планировщик оптимизированы.")
+    print("Бот запущен. Лояльный парсинг локальных пабликов активирован.")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
